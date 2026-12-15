@@ -8,7 +8,10 @@ use crate::table::Op;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Command {
     Palette,
+    NewTab,
     Open,
+    SaveAs,
+    Save,
     CloseTab,
     PrevTab,
     NextTab,
@@ -41,7 +44,10 @@ impl Command {
     /// come before the shorter ones they contain (checked by a test).
     pub const ALL: &[Command] = &[
         Command::Palette,
+        Command::NewTab,
         Command::Open,
+        Command::SaveAs,
+        Command::Save,
         Command::CloseTab,
         Command::PrevTab,
         Command::NextTab,
@@ -69,7 +75,10 @@ impl Command {
     pub fn label(self) -> &'static str {
         match self {
             Command::Palette => "Command palette",
+            Command::NewTab => "New scratchpad",
             Command::Open => "Open file",
+            Command::SaveAs => "Save as…",
+            Command::Save => "Save",
             Command::CloseTab => "Close tab",
             Command::PrevTab => "Previous tab",
             Command::NextTab => "Next tab",
@@ -101,7 +110,10 @@ impl Command {
     pub fn shortcut(self) -> Option<KeyboardShortcut> {
         let (modifiers, key) = match self {
             Command::Palette => (CTRL, Key::P),
+            Command::NewTab => (CTRL, Key::N),
             Command::Open => (CTRL, Key::O),
+            Command::SaveAs => (CTRL_SHIFT, Key::S),
+            Command::Save => (CTRL, Key::S),
             Command::CloseTab => (CTRL, Key::W),
             Command::PrevTab => (CTRL_SHIFT, Key::Tab),
             Command::NextTab => (CTRL, Key::Tab),

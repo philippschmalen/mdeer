@@ -7,6 +7,7 @@ mod instance;
 mod palette;
 #[cfg(windows)]
 mod register;
+mod scratch;
 mod source;
 mod table;
 mod theme;
@@ -15,17 +16,25 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::Receiver;
 
-use doc::Doc;
+use doc::{Doc, DocId};
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, OutputCommand, ViewportCommand};
+use egui_commonmark::CommonMarkCache;
+use instance::Launch;
 use palette::{Command, Outcome, Palette, Scope};
 
 struct App {
     docs: Vec<Doc>,
     active: usize,
     title: String,
-    /// Files forwarded by later `mdeer` invocations.
-    inbox: Option<Receiver<PathBuf>>,
+    /// Launches forwarded by later `mdeer` invocations.
+    inbox: Option<Receiver<Launch>>,
     pending_close: Option<PendingClose>,
+    /// Inline confirmation for closing a single non-empty scratchpad tab.
+    pending_scratch_close: Option<DocId>,
+    /// Shared Reading-view cache, initialized lazily on first Reading view render.
+    markdown_cache: Option<CommonMarkCache>,
+    /// Per-user scratchpad directory (temp dir in tests).
+    scratch_dir: Option<PathBuf>,
     /// Last zoom factor written to `zoom_file()`.
     saved_zoom: f32,
     palette: Option<Palette>,
@@ -34,16 +43,16 @@ struct App {
 }
 
 enum CloseTarget {
-    Tab(PathBuf),
+    Tab(DocId),
     Window,
 }
 
 struct PendingClose {
     target: CloseTarget,
-    failed: Vec<PathBuf>,
-    confirming: Option<PathBuf>,
+    failed: Vec<DocId>,
+    confirming: Option<DocId>,
     /// Approval applies only to this document's exact pending text.
-    discarded: Vec<(PathBuf, String)>,
+    discarded: Vec<(DocId, String)>,
 }
 
 /// Whether `shortcut` was pressed this frame, without consuming it.
@@ -134,14 +143,98 @@ fn local_link(dir: &Path, url: &str) -> Option<(PathBuf, Option<String>)> {
     Some((dir.join(percent_decode(path)), anchor))
 }
 
+fn markdown_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.is_file() && is_markdown(p))
+        .collect();
+    files.sort_by_key(|p| {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+    });
+    if files.is_empty() {
+        return Err(format!("no .md files in {}", dir.display()));
+    }
+    Ok(files)
+}
+
 impl App {
+    fn next_scratch_path(&self) -> PathBuf {
+        let dir = self
+            .scratch_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("mdeer-scratch"));
+        scratch::next_path(&dir)
+    }
+
+    fn new_scratch_tab(&mut self) {
+        let doc = Doc::new_scratch(self.next_scratch_path());
+        self.docs.push(doc);
+        self.active = self.docs.len() - 1;
+        self.focus_editor = true;
+    }
+
+    /// Loads non-empty persisted scratchpads not already open in this window.
+    fn restore_persisted_scratchpads(&mut self) -> Option<usize> {
+        let dir = self.scratch_dir.as_ref()?;
+        let mut first = None;
+        for path in scratch::list_persisted(dir) {
+            if self
+                .docs
+                .iter()
+                .any(|d| d.scratch_storage() == Some(path.as_path()))
+            {
+                continue;
+            }
+            let Ok(doc) = Doc::open_scratch(path) else {
+                continue;
+            };
+            if doc.is_empty_scratch() {
+                doc.delete_scratch_file();
+                continue;
+            }
+            let idx = self.docs.len();
+            self.docs.push(doc);
+            first.get_or_insert(idx);
+        }
+        first
+    }
+
+    /// Lands in a ready-to-type scratchpad: reuses an open scratchpad tab if present,
+    /// otherwise restores persisted scratchpads or creates a fresh blank one.
+    fn focus_or_open_scratchpad(&mut self) {
+        if let Some(doc) = self.docs.get_mut(self.active)
+            && doc.is_scratch()
+        {
+            doc.editing = true;
+            self.focus_editor = true;
+            return;
+        }
+        if let Some(idx) = self.docs.iter().position(Doc::is_scratch) {
+            self.active = idx;
+            self.docs[idx].editing = true;
+            self.focus_editor = true;
+            return;
+        }
+        if let Some(first) = self.restore_persisted_scratchpads() {
+            self.active = first;
+            self.docs[first].editing = true;
+            self.focus_editor = true;
+        } else {
+            self.new_scratch_tab();
+        }
+    }
+
     /// Focus `path` if it is already open, else open it in a new tab.
     fn open(&mut self, path: &Path) -> std::io::Result<()> {
-        let canonical = std::fs::canonicalize(path)?;
+        let key = doc::file_key(path)?;
         let existing = self
             .docs
             .iter()
-            .position(|d| std::fs::canonicalize(&d.path).is_ok_and(|p| p == canonical));
+            .position(|d| d.path().and_then(|p| doc::file_key(p).ok()).as_ref() == Some(&key));
         self.active = match existing {
             Some(i) => i,
             None => {
@@ -149,26 +242,130 @@ impl App {
                 self.docs.len() - 1
             }
         };
+        self.focus_editor = self.docs[self.active].editing;
         Ok(())
     }
 
+    fn report_error(&mut self, msg: String) {
+        if let Some(doc) = self.docs.get_mut(self.active) {
+            doc.error = Some(msg);
+        } else {
+            eprintln!("mdeer: {msg}");
+        }
+    }
+
+    fn open_path_or_dir(&mut self, path: &Path) {
+        if path.is_dir() {
+            match markdown_files_in_dir(path) {
+                Ok(files) => {
+                    for file in files {
+                        if let Err(e) = self.open(&file) {
+                            self.report_error(format!("{}: {e}", file.display()));
+                        }
+                    }
+                }
+                Err(msg) => self.report_error(msg),
+            }
+        } else if let Err(e) = self.open(path) {
+            self.report_error(format!("{}: {e}", path.display()));
+        }
+    }
+
     fn open_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown"]);
-        if let Some(dir) = self.docs.get(self.active).and_then(|d| d.path.parent()) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("All files", &["*"]);
+        if let Some(dir) = self.docs.get(self.active).and_then(|d| d.path()?.parent()) {
             dialog = dialog.set_directory(dir);
         }
         for path in dialog.pick_files().unwrap_or_default() {
             if let Err(e) = self.open(&path) {
-                if let Some(doc) = self.docs.get_mut(self.active) {
-                    doc.error = Some(format!("{}: {e}", path.display()));
-                } else {
-                    eprintln!("mdeer: {}: {e}", path.display());
-                }
+                self.report_error(format!("{}: {e}", path.display()));
             }
         }
     }
 
+    fn save_doc_to(&mut self, idx: usize, dest: &Path) -> Result<(), String> {
+        let dest_key = doc::file_key(dest).map_err(|e| format!("Could not save: {e}"))?;
+        let duplicate = self.docs.iter().enumerate().any(|(j, d)| {
+            j != idx && d.path().and_then(|p| doc::file_key(p).ok()).as_ref() == Some(&dest_key)
+        });
+        if duplicate {
+            return Err("That file is already open in another tab.".to_owned());
+        }
+        self.docs[idx]
+            .save_as(dest)
+            .map_err(|e| format!("Could not save: {e}"))
+    }
+
+    fn save_dialog(&mut self, idx: usize) -> bool {
+        let Some(doc) = self.docs.get(idx) else {
+            return false;
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("All files", &["*"]);
+        if let Some(path) = doc.path() {
+            if let Some(dir) = path.parent() {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                dialog = dialog.set_file_name(name);
+            }
+        } else {
+            dialog = dialog.set_file_name(scratch::suggested_filename(&doc.text));
+        }
+        let Some(dest) = dialog.save_file() else {
+            return false;
+        };
+        match self.save_doc_to(idx, &dest) {
+            Ok(()) => true,
+            Err(msg) => {
+                self.docs[idx].error = Some(msg);
+                false
+            }
+        }
+    }
+
+    fn remove_tab(&mut self, id: DocId, ctx: &egui::Context) {
+        self.docs.retain(|doc| doc.doc_id() != id);
+        if self.pending_scratch_close == Some(id) {
+            self.pending_scratch_close = None;
+        }
+        self.active = self.active.min(self.docs.len().saturating_sub(1));
+        if self.docs.is_empty() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else {
+            self.focus_editor = self.docs[self.active].editing;
+        }
+    }
+
+    fn discard_scratch_tab(&mut self, id: DocId, ctx: &egui::Context) {
+        if let Some(doc) = self.docs.iter().find(|d| d.doc_id() == id) {
+            doc.delete_scratch_file();
+        }
+        self.remove_tab(id, ctx);
+    }
+
     fn request_close(&mut self, target: CloseTarget, ctx: &egui::Context) {
+        match target {
+            CloseTarget::Window => {
+                self.pending_scratch_close = None;
+            }
+            CloseTarget::Tab(id) => {
+                if let Some(idx) = self.docs.iter().position(|d| d.doc_id() == id)
+                    && self.docs[idx].is_scratch()
+                {
+                    if self.docs[idx].is_empty_scratch() {
+                        self.discard_scratch_tab(id, ctx);
+                    } else {
+                        self.active = idx;
+                        self.pending_scratch_close = Some(id);
+                    }
+                    return;
+                }
+            }
+        }
         self.finish_close(
             PendingClose {
                 target,
@@ -184,22 +381,22 @@ impl App {
         pending.failed.clear();
         pending.confirming = None;
         for doc in &mut self.docs {
-            if matches!(&pending.target, CloseTarget::Tab(path) if path != &doc.path) {
+            if matches!(pending.target, CloseTarget::Tab(id) if id != doc.doc_id()) {
                 continue;
             }
             let discarded = pending
                 .discarded
                 .iter()
-                .any(|(path, text)| path == &doc.path && text == &doc.text);
+                .any(|(id, text)| *id == doc.doc_id() && text == &doc.text);
             if !discarded && !doc.autosave(true) {
-                pending.failed.push(doc.path.clone());
+                pending.failed.push(doc.doc_id());
             }
         }
-        if let Some(first) = pending.failed.first() {
+        if let Some(&first) = pending.failed.first() {
             self.active = self
                 .docs
                 .iter()
-                .position(|doc| &doc.path == first)
+                .position(|doc| doc.doc_id() == first)
                 .unwrap_or(0);
             self.docs[self.active].editing = true;
             self.pending_close = Some(pending);
@@ -209,7 +406,7 @@ impl App {
             return;
         }
         match pending.target {
-            CloseTarget::Tab(path) => self.docs.retain(|doc| doc.path != path),
+            CloseTarget::Tab(id) => self.docs.retain(|doc| doc.doc_id() != id),
             CloseTarget::Window => self.docs.clear(),
         }
         self.pending_close = None;
@@ -221,7 +418,7 @@ impl App {
 
     fn close_active(&mut self, ctx: &egui::Context) {
         if let Some(doc) = self.docs.get(self.active) {
-            self.request_close(CloseTarget::Tab(doc.path.clone()), ctx);
+            self.request_close(CloseTarget::Tab(doc.doc_id()), ctx);
         }
     }
 
@@ -250,7 +447,7 @@ impl App {
 
     fn can_run(&self, ctx: &egui::Context, cmd: Command) -> bool {
         let Some(doc) = self.docs.get(self.active) else {
-            return cmd == Command::Open;
+            return matches!(cmd, Command::Open | Command::NewTab);
         };
         match cmd.scope() {
             Scope::Always => true,
@@ -270,10 +467,29 @@ impl App {
                     .collect();
                 self.palette = Some(Palette::new(available));
             }
+            Command::NewTab => self.new_scratch_tab(),
             Command::Open => self.open_dialog(),
+            Command::Save => {
+                if let Some(doc) = self.docs.get(self.active) {
+                    if doc.is_scratch() {
+                        self.save_dialog(self.active);
+                    } else {
+                        self.docs[self.active].save_explicit();
+                    }
+                }
+            }
+            Command::SaveAs => {
+                self.save_dialog(self.active);
+            }
             Command::CloseTab => self.close_active(ctx),
-            Command::PrevTab if n > 0 => self.active = (self.active + n - 1) % n,
-            Command::NextTab if n > 0 => self.active = (self.active + 1) % n,
+            Command::PrevTab if n > 0 => {
+                self.active = (self.active + n - 1) % n;
+                self.focus_editor = self.docs[self.active].editing;
+            }
+            Command::NextTab if n > 0 => {
+                self.active = (self.active + 1) % n;
+                self.focus_editor = self.docs[self.active].editing;
+            }
             Command::ZoomIn => egui::gui_zoom::zoom_in(ctx),
             Command::ZoomOut => egui::gui_zoom::zoom_out(ctx),
             Command::ZoomReset => ctx.set_zoom_factor(DEFAULT_ZOOM),
@@ -316,25 +532,33 @@ impl App {
         }
     }
 
-    /// Only shown with more than one file open.
+    /// Only shown with more than one tab open.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         if self.docs.len() < 2 {
             return;
         }
         let mut close = None;
+        let mut add_scratch = false;
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (i, doc) in self.docs.iter().enumerate() {
                     let tab = ui.selectable_label(i == self.active, doc.name());
                     if tab.clicked() {
                         self.active = i;
+                        self.focus_editor = doc.editing;
                     }
                     if tab.middle_clicked() || ui.small_button("×").clicked() {
                         close = Some(i);
                     }
                 }
+                if ui.small_button("+").clicked() {
+                    add_scratch = true;
+                }
             });
         });
+        if add_scratch {
+            self.new_scratch_tab();
+        }
         if let Some(i) = close {
             self.active = i;
             self.close_active(ui.ctx());
@@ -343,27 +567,98 @@ impl App {
 
     fn receive_forwarded(&mut self, ctx: &egui::Context) {
         let Some(inbox) = &self.inbox else { return };
-        let paths: Vec<PathBuf> = inbox.try_iter().collect();
-        if paths.is_empty() {
+        let launches: Vec<Launch> = inbox.try_iter().collect();
+        if launches.is_empty() {
             return;
         }
-        for path in paths {
-            if let Err(e) = self.open(&path) {
-                if let Some(doc) = self.docs.get_mut(self.active) {
-                    doc.error = Some(format!("{}: {e}", path.display()));
-                } else {
-                    eprintln!("mdeer: {}: {e}", path.display());
-                }
+        for launch in launches {
+            match launch {
+                Launch::Scratch => self.focus_or_open_scratchpad(),
+                Launch::Open(path) => self.open_path_or_dir(&path),
             }
         }
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
+    fn handle_dropped_files(&mut self, ui: &egui::Ui) {
+        let paths: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        for path in paths {
+            self.open_path_or_dir(&path);
+        }
+    }
+
+    fn scratch_close_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.pending_scratch_close else {
+            return;
+        };
+        let Some(idx) = self.docs.iter().position(|d| d.doc_id() == id) else {
+            self.pending_scratch_close = None;
+            return;
+        };
+        if !self.docs[idx].is_scratch() || self.docs[idx].is_empty_scratch() {
+            self.pending_scratch_close = None;
+            return;
+        }
+        if self.palette.is_none() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.pending_scratch_close = None;
+            self.focus_editor = self.docs[self.active].editing;
+            return;
+        }
+        let name = self.docs[idx].name();
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        egui::Frame::side_top_panel(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    theme::YELLOW,
+                    format!(
+                        "Close \"{name}\"? This untitled scratchpad will be permanently deleted."
+                    ),
+                );
+                save = ui.button("Save…").clicked();
+                discard = ui.button("Discard").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel {
+            self.pending_scratch_close = None;
+            self.focus_editor = self.docs[self.active].editing;
+        } else if discard {
+            self.discard_scratch_tab(id, ui.ctx());
+        } else if save && self.save_dialog(idx) {
+            self.remove_tab(id, ui.ctx());
+        }
+    }
+
     fn close_banner(&mut self, ui: &mut egui::Ui) {
         let Some(pending) = &mut self.pending_close else {
             return;
         };
+        let failed_labels: Vec<(DocId, String)> = pending
+            .failed
+            .iter()
+            .filter_map(|&id| {
+                self.docs
+                    .iter()
+                    .find(|d| d.doc_id() == id)
+                    .map(|d| (id, d.display_location()))
+            })
+            .collect();
+        let confirming_label = pending.confirming.and_then(|id| {
+            self.docs
+                .iter()
+                .find(|d| d.doc_id() == id)
+                .map(|d| (id, d.display_location()))
+        });
         let mut retry = false;
         let mut cancel = false;
         let mut confirmed = false;
@@ -373,15 +668,15 @@ impl App {
                 theme::RED,
                 "Close stopped. All pending edits are still open.",
             );
-            for path in &pending.failed {
-                ui.label(path.display().to_string());
+            for (_, label) in &failed_labels {
+                ui.label(label);
             }
             ui.horizontal_wrapped(|ui| {
                 retry = ui.button("Retry close").clicked();
                 cancel = ui.button("Cancel close").clicked();
-                if let Some(path) = pending.confirming.clone() {
+                if let Some((_, label)) = &confirming_label {
                     if ui
-                        .button(format!("Confirm discard unsaved edits: {}", path.display()))
+                        .button(format!("Confirm discard unsaved edits: {label}"))
                         .clicked()
                     {
                         confirmed = true;
@@ -389,12 +684,12 @@ impl App {
                     if ui.button("Keep edits").clicked() {
                         pending.confirming = None;
                     }
-                } else if let Some(path) = pending.failed.first()
+                } else if let Some((id, label)) = failed_labels.first()
                     && ui
-                        .button(format!("Discard unsaved edits for {}…", path.display()))
+                        .button(format!("Discard unsaved edits for {label}…"))
                         .clicked()
                 {
-                    pending.confirming = Some(path.clone());
+                    pending.confirming = Some(*id);
                 }
             });
         });
@@ -412,16 +707,16 @@ impl App {
         let Some(pending) = &mut self.pending_close else {
             return;
         };
-        let Some(path) = pending.confirming.take() else {
+        let Some(id) = pending.confirming.take() else {
             return;
         };
-        if !pending.failed.contains(&path) {
+        if !pending.failed.contains(&id) {
             return;
         }
-        let Some(doc) = self.docs.iter().find(|doc| doc.path == path) else {
+        let Some(doc) = self.docs.iter().find(|doc| doc.doc_id() == id) else {
             return;
         };
-        pending.discarded.push((path, doc.text.clone()));
+        pending.discarded.push((id, doc.text.clone()));
         let pending = self.pending_close.take().expect("pending close");
         self.finish_close(pending, ctx);
     }
@@ -482,7 +777,11 @@ impl App {
     /// Relative links open as tabs (markdown) or with the system default app
     /// (anything else); `scheme://` links are left for egui to open in the browser.
     fn follow_local_links(&mut self, ctx: &egui::Context) {
-        let Some(dir) = self.docs[self.active].path.parent().map(Path::to_path_buf) else {
+        let Some(dir) = self.docs[self.active]
+            .path()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+        else {
             return;
         };
         let mut targets = Vec::new();
@@ -544,6 +843,7 @@ impl eframe::App for App {
 impl App {
     fn show(&mut self, ui: &mut egui::Ui) {
         self.receive_forwarded(ui.ctx());
+        self.handle_dropped_files(ui);
         self.viewport_close(ui.ctx());
         self.persist_zoom(ui);
         if self.docs.is_empty() {
@@ -576,18 +876,24 @@ impl App {
         }
         self.palette(ui.ctx());
         self.tab_bar(ui);
+        self.scratch_close_banner(ui);
+        if self.docs.is_empty() {
+            return;
+        }
         self.close_banner(ui);
         if self.docs.is_empty() {
             return;
         }
         self.banner(ui);
-        let doc = &mut self.docs[self.active];
         let focus = std::mem::take(&mut self.focus_editor) && self.palette.is_none();
+        let doc = &mut self.docs[self.active];
+        let markdown_cache = &mut self.markdown_cache;
         egui::CentralPanel::default().show(ui, |ui| {
             if doc.editing {
                 doc.source_view(ui, focus);
             } else {
-                doc.reading_view(ui);
+                let cache = markdown_cache.get_or_insert_with(doc::markdown_cache);
+                doc.reading_view(ui, cache);
             }
         });
         self.follow_local_links(ui.ctx());
@@ -601,31 +907,33 @@ impl App {
     }
 }
 
-/// `mdeer <file>...` opens those files; bare `mdeer` opens every `.md` in the current directory.
-fn files_from_args(args: &[String]) -> Result<Vec<PathBuf>, String> {
-    if !args.is_empty() {
-        #[cfg(unix)]
-        let path = |a: &String| desktop::from_windows_path(a).unwrap_or_else(|| PathBuf::from(a));
-        #[cfg(windows)]
-        let path = PathBuf::from;
-        return Ok(args.iter().map(path).collect());
+#[derive(Debug, PartialEq, Eq)]
+enum Startup {
+    Scratch,
+    Files(Vec<PathBuf>),
+}
+
+/// Bare `mdeer` opens a scratchpad; `mdeer <file>...` opens files (creating new ones lazily);
+/// `mdeer <dir>` opens every `.md` file in that directory.
+fn resolve_args(args: &[String]) -> Result<Startup, String> {
+    if args.is_empty() {
+        return Ok(Startup::Scratch);
     }
-    let dir = std::env::current_dir().map_err(|e| e.to_string())?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| p.is_file() && is_markdown(p))
-        .collect();
-    files.sort_by_key(|p| {
-        p.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase()
-    });
-    if files.is_empty() {
-        return Err(format!("no .md files in {}", dir.display()));
+    #[cfg(unix)]
+    let map_arg = |a: &String| desktop::from_windows_path(a).unwrap_or_else(|| PathBuf::from(a));
+    #[cfg(windows)]
+    let map_arg = PathBuf::from;
+
+    let mut files = Vec::new();
+    for arg in args {
+        let path = map_arg(arg);
+        if path.is_dir() {
+            files.extend(markdown_files_in_dir(&path)?);
+        } else {
+            files.push(path);
+        }
     }
-    Ok(files)
+    Ok(Startup::Files(files))
 }
 
 fn window_icon() -> egui::IconData {
@@ -710,19 +1018,19 @@ fn main() -> ExitCode {
     {
         return code;
     }
-    let files = match files_from_args(&args) {
-        Ok(files) => files,
-        Err(e) => {
-            return fail(&e.to_string());
-        }
+    let startup = match resolve_args(&args) {
+        Ok(startup) => startup,
+        Err(e) => return fail(&e),
     };
-    // The running instance has another working directory.
-    let files: Vec<PathBuf> = files
-        .iter()
-        .map(|f| std::path::absolute(f).unwrap_or_else(|_| f.clone()))
-        .collect();
+    let launches: Vec<Launch> = match &startup {
+        Startup::Scratch => vec![Launch::Scratch],
+        Startup::Files(files) => files
+            .iter()
+            .map(|f| Launch::Open(std::path::absolute(f).unwrap_or_else(|_| f.clone())))
+            .collect(),
+    };
     let socket = instance::socket_name();
-    if instance::forward(&socket, &files) {
+    if instance::forward(&socket, &launches) {
         return ExitCode::SUCCESS;
     }
     #[cfg(unix)]
@@ -735,17 +1043,26 @@ fn main() -> ExitCode {
         title: String::new(),
         inbox: None,
         pending_close: None,
+        pending_scratch_close: None,
+        markdown_cache: None,
+        scratch_dir: scratch::dir(),
         saved_zoom: load_zoom(),
         palette: None,
         focus_editor: false,
     };
-    for file in &files {
-        if let Err(e) = app.open(file) {
-            return fail(&format!("{}: {e}", file.display()));
+    match startup {
+        Startup::Scratch => app.focus_or_open_scratchpad(),
+        Startup::Files(files) => {
+            for file in &files {
+                if let Err(e) = app.open(file) {
+                    return fail(&format!("{}: {e}", file.display()));
+                }
+            }
+            app.active = 0;
+            app.focus_editor = app.docs[0].editing;
         }
     }
-    app.active = 0;
-    app.title = app.docs[0].title();
+    app.title = app.docs[app.active].title();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -812,6 +1129,7 @@ mod tests {
                 Doc::open(&path).unwrap()
             })
             .collect();
+        let scratch_dir = dir.join("scratch");
         (
             App {
                 docs,
@@ -819,6 +1137,9 @@ mod tests {
                 title: String::new(),
                 inbox: None,
                 pending_close: None,
+                pending_scratch_close: None,
+                markdown_cache: None,
+                scratch_dir: Some(scratch_dir),
                 saved_zoom: DEFAULT_ZOOM,
                 palette: None,
                 focus_editor: false,
@@ -833,8 +1154,9 @@ mod tests {
     }
 
     fn fail_reads(doc: &Doc) {
-        std::fs::remove_file(&doc.path).unwrap();
-        std::fs::create_dir(&doc.path).unwrap();
+        let path = doc.path().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
     }
 
     fn viewport_command(output: &egui::FullOutput, command: ViewportCommand) -> bool {
@@ -952,7 +1274,7 @@ mod tests {
         assert!(!viewport_command(&output, ViewportCommand::Close));
         app.confirm_discard(&ctx);
         assert_eq!(app.docs.len(), 1, "discard needs an explicit confirmation");
-        let path = app.docs[0].path.clone();
+        let path = app.docs[0].path().unwrap().to_path_buf();
         click_label(
             &ctx,
             &format!("Discard unsaved edits for {}…", path.display()),
@@ -981,7 +1303,9 @@ mod tests {
         assert!(app.docs.is_empty());
         let (sender, inbox) = std::sync::mpsc::channel();
         app.inbox = Some(inbox);
-        sender.send(files.0.join("missing.md")).unwrap();
+        sender
+            .send(Launch::Open(files.0.join("missing-dir").join("missing.md")))
+            .unwrap();
         ctx.run_ui(Default::default(), |ui| {
             app.receive_forwarded(ui.ctx());
             app.shortcuts(ui);
@@ -1014,30 +1338,30 @@ mod tests {
         assert_eq!(app.active, 1);
         assert!(app.docs[0].edited_at.is_none());
         assert_eq!(
-            std::fs::read_to_string(&app.docs[0].path).unwrap(),
+            std::fs::read_to_string(app.docs[0].path().unwrap()).unwrap(),
             "pending 0",
             "earlier successful saves remain; close is not a transaction"
         );
         assert_eq!(app.pending_close.as_ref().unwrap().failed.len(), 2);
-        app.pending_close.as_mut().unwrap().confirming = Some(app.docs[1].path.clone());
+        app.pending_close.as_mut().unwrap().confirming = Some(app.docs[1].doc_id());
         app.confirm_discard(&ctx);
         assert_eq!(app.docs.len(), 3);
         assert_eq!(
             app.pending_close.as_ref().unwrap().failed,
-            vec![app.docs[2].path.clone()],
+            vec![app.docs[2].doc_id()],
             "confirming one file cannot discard another"
         );
         assert_eq!(app.docs[2].text, "pending 2");
         // A new edit invalidates an earlier document-specific discard approval.
         edit(&mut app.docs[1], "new edits after approval");
-        app.pending_close.as_mut().unwrap().confirming = Some(app.docs[2].path.clone());
+        app.pending_close.as_mut().unwrap().confirming = Some(app.docs[2].doc_id());
         app.confirm_discard(&ctx);
         assert_eq!(app.docs.len(), 3);
         assert_eq!(
             app.pending_close.as_ref().unwrap().failed,
-            vec![app.docs[1].path.clone()]
+            vec![app.docs[1].doc_id()]
         );
-        app.pending_close.as_mut().unwrap().confirming = Some(app.docs[1].path.clone());
+        app.pending_close.as_mut().unwrap().confirming = Some(app.docs[1].doc_id());
         let mut output = ctx.run_ui(Default::default(), |ui| app.confirm_discard(ui.ctx()));
         output.textures_delta.clear();
         assert!(app.docs.is_empty());
@@ -1049,7 +1373,7 @@ mod tests {
         let (mut app, _files) = app_fixture("tab-retry", &["a", "b"]);
         app.active = 1;
         edit(&mut app.docs[1], "pending");
-        let path = app.docs[1].path.clone();
+        let path = app.docs[1].path().unwrap().to_path_buf();
         fail_reads(&app.docs[1]);
         let ctx = egui::Context::default();
         app.close_active(&ctx);
@@ -1089,7 +1413,7 @@ mod tests {
             assert_eq!(app.docs[0].conflict_count(), 1);
             assert!(app.docs[0].autosave(true));
             assert_eq!(
-                std::fs::read_to_string(&app.docs[0].path).unwrap(),
+                std::fs::read_to_string(app.docs[0].path().unwrap()).unwrap(),
                 app.docs[0].text
             );
             assert!(app.docs[0].has_conflicts());
@@ -1293,5 +1617,204 @@ mod tests {
     fn percent_decoding() {
         assert_eq!(percent_decode("a%20b%zz%"), "a b%zz%");
         assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[test]
+    fn resolve_args_maps_bare_launch_to_scratch_and_expands_directories() {
+        assert_eq!(resolve_args(&[]), Ok(Startup::Scratch));
+
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(".test-artifacts")
+            .join(format!("app-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_arg = vec![dir.display().to_string()];
+        assert!(resolve_args(&dir_arg).unwrap_err().contains("no .md files"));
+
+        std::fs::write(dir.join("b.md"), "b").unwrap();
+        std::fs::write(dir.join("A.md"), "a").unwrap();
+        std::fs::write(dir.join("ignore.txt"), "x").unwrap();
+        assert_eq!(
+            resolve_args(&dir_arg),
+            Ok(Startup::Files(vec![dir.join("A.md"), dir.join("b.md")]))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scratchpad_persists_across_window_close_and_stays_lazy_without_reading_cache() {
+        let (mut app, files) = app_fixture("scratch-persist", &[]);
+        let ctx = egui::Context::default();
+        app.focus_or_open_scratchpad();
+        assert_eq!(app.docs.len(), 1);
+        assert!(app.docs[0].is_scratch());
+        assert!(app.docs[0].editing);
+        assert!(app.focus_editor);
+
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.markdown_cache.is_none(),
+            "Source view scratchpad must not initialize CommonMarkCache"
+        );
+
+        edit(&mut app.docs[0], "# First idea\nhello");
+        // Second scratchpad via Ctrl+N stays empty and should not persist.
+        frame(&mut app, &ctx, vec![press(CTRL, Key::N)]);
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.active, 1);
+
+        // Window close saves non-empty scratchpads silently without prompting.
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            app.request_close(CloseTarget::Window, ui.ctx());
+        });
+        output.textures_delta.clear();
+        assert!(app.docs.is_empty());
+        assert!(app.pending_close.is_none());
+        assert!(app.pending_scratch_close.is_none());
+        assert!(viewport_command(&output, ViewportCommand::Close));
+
+        // Reopening bare mdeer restores the non-empty scratchpad in Source view.
+        let mut reopened = App {
+            docs: Vec::new(),
+            active: 0,
+            title: String::new(),
+            inbox: None,
+            pending_close: None,
+            pending_scratch_close: None,
+            markdown_cache: None,
+            scratch_dir: Some(files.0.join("scratch")),
+            saved_zoom: DEFAULT_ZOOM,
+            palette: None,
+            focus_editor: false,
+        };
+        reopened.focus_or_open_scratchpad();
+        assert_eq!(reopened.docs.len(), 1);
+        assert_eq!(reopened.docs[0].text, "# First idea\nhello");
+        assert_eq!(reopened.docs[0].name(), "First idea");
+        assert!(reopened.docs[0].editing);
+
+        // Toggle to Reading view initializes the shared cache lazily.
+        frame(&mut reopened, &ctx, vec![press(CTRL, Key::E)]);
+        assert!(!reopened.docs[0].editing);
+        assert!(reopened.markdown_cache.is_some());
+    }
+
+    #[test]
+    fn scratchpad_tab_close_prompts_only_when_non_empty_and_discard_deletes_storage() {
+        let (mut app, _files) = app_fixture("scratch-close", &["file"]);
+        let ctx = egui::Context::default();
+        app.new_scratch_tab();
+        // Empty scratchpad closes silently.
+        app.close_active(&ctx);
+        assert_eq!(app.docs.len(), 1);
+        assert!(app.pending_scratch_close.is_none());
+
+        // Non-empty scratchpad asks via non-modal inline banner.
+        app.new_scratch_tab();
+        edit(&mut app.docs[1], "# Draft\nnotes");
+        assert!(app.docs[1].autosave(true));
+        let storage = app.docs[1].scratch_storage().unwrap().to_path_buf();
+        assert!(storage.exists());
+
+        app.close_active(&ctx);
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.pending_scratch_close, Some(app.docs[1].doc_id()));
+
+        // Escape cancels the banner cleanly.
+        frame(&mut app, &ctx, vec![press(Modifiers::NONE, Key::Escape)]);
+        assert!(app.pending_scratch_close.is_none());
+        assert_eq!(app.docs.len(), 2);
+
+        // Discard permanently removes storage and closes the tab.
+        app.close_active(&ctx);
+        click_label(&ctx, "Discard", egui::PointerButton::Primary, |ui| {
+            app.scratch_close_banner(ui)
+        });
+        assert_eq!(app.docs.len(), 1);
+        assert!(app.pending_scratch_close.is_none());
+        assert!(!storage.exists());
+    }
+
+    #[test]
+    fn warm_scratch_ipc_loads_persisted_scratchpads_once_and_reuses_open_tab() {
+        let (mut app, files) = app_fixture("warm-scratch", &["real file"]);
+        let scratch_dir = files.0.join("scratch");
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        let saved = scratch::next_path(&scratch_dir);
+        std::fs::write(&saved, "# Saved earlier\n").unwrap();
+
+        // Cold open of real file did not load persisted scratchpads.
+        assert_eq!(app.docs.len(), 1);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.inbox = Some(rx);
+        let ctx = egui::Context::default();
+
+        // Bare `mdeer` while running restores persisted scratchpads and focuses them.
+        tx.send(Launch::Scratch).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.docs[1].text, "# Saved earlier\n");
+
+        // Running bare `mdeer` again reuses the existing scratchpad without duplicating.
+        app.active = 0;
+        tx.send(Launch::Scratch).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.active, 1);
+        assert!(app.docs[1].editing);
+    }
+
+    #[test]
+    fn tab_bar_plus_button_and_save_as_duplicate_guard() {
+        let (mut app, files) = app_fixture("plus-save-as", &["a", "b"]);
+        let ctx = egui::Context::default();
+        click_label(&ctx, "+", egui::PointerButton::Primary, |ui| {
+            app.tab_bar(ui)
+        });
+        assert_eq!(app.docs.len(), 3);
+        assert_eq!(app.active, 2);
+        assert!(app.docs[2].is_scratch());
+
+        // Refuses Save As onto a path already open in another tab.
+        let existing = app.docs[0].path().unwrap().to_path_buf();
+        assert!(app.save_doc_to(2, &existing).is_err());
+
+        // Succeeds saving to a fresh path.
+        edit(&mut app.docs[2], "# Fresh\n");
+        let fresh = files.0.join("fresh.md");
+        app.save_doc_to(2, &fresh).unwrap();
+        assert!(!app.docs[2].is_scratch());
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "# Fresh\n");
+    }
+
+    #[derive(Debug)]
+    struct TestDroppedFile(PathBuf);
+
+    impl egui::DroppedFile for TestDroppedFile {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn dropped_file_opens_in_a_new_tab() {
+        let (mut app, files) = app_fixture("drop", &["first"]);
+        let extra = files.0.join("dropped.md");
+        std::fs::write(&extra, "# Dropped\n").unwrap();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            dropped_files: vec![std::sync::Arc::new(TestDroppedFile(extra.clone()))],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear();
+        assert_eq!(app.docs.len(), 2);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.docs[1].text, "# Dropped\n");
     }
 }
