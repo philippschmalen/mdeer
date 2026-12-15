@@ -4538,7 +4538,7 @@ SOFTWARE.
 
 Used by:
 
-- [mdeer 0.5.1](https://github.com/philippschmalen/mdeer)
+- [mdeer 0.6.0](https://github.com/philippschmalen/mdeer)
 
 ```
 MIT License
