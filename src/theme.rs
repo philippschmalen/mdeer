@@ -1,6 +1,10 @@
-//! Tokyo Night (Night variant) palette applied to egui's dark visuals.
+//! Tokyo Night (Night variant) palette and JetBrains Mono font setup.
 
-use eframe::egui::{Color32, Context, Stroke, Visuals};
+use std::sync::Arc;
+
+use eframe::egui::{Color32, Context, FontData, FontDefinitions, FontFamily, Stroke, Visuals};
+
+const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
 
 const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -52,4 +56,39 @@ pub fn apply(ctx: &Context) {
     w.active.fg_stroke = Stroke::new(2.0, BLUE);
 
     ctx.set_visuals(v);
+    ctx.set_fonts(fonts());
+}
+
+fn fonts() -> FontDefinitions {
+    let mut defs = FontDefinitions::default();
+    defs.font_data.remove("Hack");
+    defs.font_data.remove("Ubuntu-Light");
+    defs.font_data.insert(
+        "JetBrainsMono".to_owned(),
+        Arc::new(FontData::from_static(JETBRAINS_MONO)),
+    );
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        let list = defs.families.entry(family).or_default();
+        list.retain(|name| name != "Hack" && name != "Ubuntu-Light");
+        list.insert(0, "JetBrainsMono".to_owned());
+    }
+    defs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jetbrains_mono_is_primary_for_every_family_with_emoji_fallback() {
+        let defs = fonts();
+        assert!(defs.font_data.contains_key("JetBrainsMono"));
+        assert!(!defs.font_data.contains_key("Hack"));
+        assert!(!defs.font_data.contains_key("Ubuntu-Light"));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let chain = &defs.families[&family];
+            assert_eq!(chain.first().map(String::as_str), Some("JetBrainsMono"));
+            assert!(chain.iter().any(|name| name == "NotoEmoji-Regular"));
+        }
+    }
 }
