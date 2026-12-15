@@ -9,21 +9,22 @@
 
 ## Features
 
-- blazingly fast, beautifully simple, lightweight
-- one window, files as tabs (tab bar hidden for a single file), no project or workspace management
-	- single instance: opening another file (CLI or Explorer) adds a tab to the running window
+- blazingly fast, beautifully simple, lightweight (no menus, toolbars, or statusline)
+- one window, files and scratchpads as tabs (tab bar hidden for a single file, minimal `+` button once 2+ tabs are open), no project or workspace management
+	- single instance: opening another file (CLI, Explorer, drag-and-drop) adds a tab to the running window; bare `mdeer` focuses/opens a scratchpad
 	- autosave changes
-	- when closed, do not remember opened files
+	- when closed, do not remember opened real files; untitled scratchpads silently autosave in per-user scratch storage and return on bare `mdeer` (only closing a non-empty scratchpad tab asks inline via Save… / Discard / Cancel)
 	- assets: render images, resolve relative links
-- tokyo night theme
-- familiar shortcuts like obsidian
-- default view is rendered formatting like Obsidian
+- JetBrains Mono font and Tokyo Night theme
+- familiar shortcuts like obsidian (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+W`, `Ctrl+P`, `Ctrl+E`)
+- default view is rendered formatting like Obsidian for existing non-empty `.md` files; scratchpads and empty/new files open in focused Source view
 - written in Rust
 - native on Linux (Ubuntu 24.04+) and Windows 11 (unsigned exe via winget), see `docs/adr/0005-native-windows-unsigned-via-winget.md`
-- `mdeer --register` integrates with the Linux desktop or Windows Explorer's "Open with"
+- `mdeer --register` integrates with the Linux desktop or Windows Explorer's "Open with" + Start Menu shortcut
 - cli
-	- `mdeer <file>` opens a single file
-	- `mdeer` opens all `.md` files in the directory as tabs
+	- `mdeer` opens a scratchpad (restoring persisted scratchpads or creating a fresh one)
+	- `mdeer <file>` opens a file (or a lazy new-file buffer created on first edit or `Ctrl+S`)
+	- `mdeer <dir>` (e.g. `mdeer .`) opens all `.md` files in the directory as tabs
 
 
 ## Dev workflow

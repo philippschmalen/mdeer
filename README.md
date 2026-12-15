@@ -2,11 +2,12 @@
 
 # MDeer
 
-A lightweight markdown reader and editor, like Notepad but for markdown. Written in Rust, Tokyo Night themed, starts in well under a second. Runs natively on Ubuntu and Windows 11.
+A lightweight markdown reader and editor, like Notepad but for markdown. Written in Rust, styled with JetBrains Mono and Tokyo Night, starts in well under a second. Runs natively on Ubuntu and Windows 11.
 
-- Opens files rendered (reading view); `Ctrl+E` switches to a syntax-highlighted source view
-- Autosaves as you type; no projects, workspaces or remembered sessions
-- One window, files as tabs; opening another file adds a tab to the running window
+- Bare `mdeer` opens straight into a focused scratchpad (silently persisted across closes, zero save popups)
+- Existing `.md` files open rendered (reading view); `Ctrl+E` switches to a syntax-highlighted source view
+- Autosaves as you type; no projects, workspaces, menus, or statusline; real files are not remembered across runs
+- One window, files and scratchpads as tabs; opening or dropping another file adds a tab to the running window
 - Local images, relative links between notes, clickable task checkboxes
 
 ## Quickstart
@@ -18,7 +19,7 @@ winget install PhilippSchmalen.MDeer
 mdeer --register
 ```
 
-`--register` adds MDeer to Explorer's **Open with** for `.md` files, and makes it the default if no other app is set. No admin rights are needed. The exe is unsigned, so Windows may warn about or block a new release until it builds a reputation. On a work machine, ask your IT department to allow it, or use the WSL2 route below.
+`--register` adds MDeer to Explorer's **Open with** for `.md` files (making it the default if no other app is set) and adds a per-user Start Menu shortcut so you can launch MDeer from Start or pin it to the taskbar like Notepad. No admin rights are needed. The exe is unsigned, so Windows may warn about or block a new release until it builds a reputation. On a work machine, ask your IT department to allow it, or use the WSL2 route below.
 
 **Ubuntu 24.04+:**
 
@@ -33,10 +34,11 @@ This installs `mdeer` to `~/.local/bin` and makes it the default app for markdow
 ## Usage
 
 ```sh
-mdeer notes.md        # open a file
+mdeer                 # open a markdown scratchpad (restores persisted scratchpads)
+mdeer notes.md        # open a file (or start a new file created lazily on first edit)
 mdeer a.md b.md       # open several as tabs
-mdeer                 # open every .md in the current folder as tabs
-mdeer --register      # make MDeer the default app for .md (Linux desktop entry / Windows Explorer)
+mdeer .               # open every .md in a directory as tabs
+mdeer --register      # register .md file association and app launcher / Start Menu shortcut
 mdeer --unregister    # undo --register
 mdeer --version       # print the version
 ```
@@ -44,13 +46,16 @@ mdeer --version       # print the version
 | Shortcut | Action |
 |---|---|
 | `Ctrl+P` | Command palette: every command and its shortcut |
+| `Ctrl+N` | New scratchpad tab |
+| `Ctrl+O` | Open file in a new tab (or drag and drop files onto the window) |
+| `Ctrl+S` | Save (promotes a scratchpad to a `.md` file; flushes a backed file) |
+| `Ctrl+Shift+S` | Save as… |
+| `Ctrl+W` | Close tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+E` | Toggle reading / source view |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | Bold / italic / link (source view) |
 | `Enter` / `Shift+Enter` | Continue list or quote (Enter on an empty item ends it) / plain newline |
 | `Tab` / `Shift+Tab` | Indent / outdent list item |
-| `Ctrl+O` | Open file in a new tab |
-| `Ctrl+W` | Close tab |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 
 ### Tables
@@ -71,7 +76,9 @@ Alignment comes from the colons in the separator row (`:--`, `:-:`, `--:`). Past
 
 In source view, `(` `[` `{` `"` and backticks auto-close, and typing over a selection with these or `*` `_` `~` `=` wraps the selection. Typing three backticks at the start of a line adds the closing fence.
 
-### External changes and closing
+### Scratchpads, external changes and closing
+
+Launching `mdeer` without arguments opens an untitled scratchpad in Source view (deriving its tab title from the first non-empty line, or `Untitled` when empty). Non-empty scratchpads autosave silently in MDeer's per-user data directory (`~/.local/share/mdeer/scratch` on Linux, `%LOCALAPPDATA%\mdeer\scratch` on Windows), so closing the window never prompts and reopening `mdeer` brings them back. Opening a specific file (`mdeer notes.md`) opens only that file without loading scratchpads. Explicitly closing a non-empty scratchpad tab (`Ctrl+W`, `×`, or middle-click) shows a non-modal inline banner to **Save…**, **Discard**, or **Cancel** (`Esc`); empty scratchpads close silently.
 
 When an external change is detected, MDeer reloads an unedited file or merges it with your unsaved edits. Non-overlapping changes combine automatically. Overlapping changes become labelled Git-style conflict markers, autosaved into the `.md` file without extra backup copies.
 

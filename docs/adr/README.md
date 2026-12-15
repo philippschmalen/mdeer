@@ -10,5 +10,6 @@
 | [0006](0006-automatic-external-change-merge.md) | Automatically merge external edits and persist conflict markers | accepted | 2026-10-28 |
 | [0007](0007-command-palette.md) | Ctrl+P command palette as the one command surface | accepted | 2026-11-11 |
 | [0008](0008-table-editing-as-source-transforms.md) | Table editing as plain-text transforms in Source view | accepted | 2026-11-11 |
+| [0009](0009-notepad-scratchpads-and-jetbrains-mono.md) | Notepad-like untitled scratchpads, lazy Reading cache, and JetBrains Mono | accepted | 2026-12-15 |
 
 Earlier decisions did not record dates.
