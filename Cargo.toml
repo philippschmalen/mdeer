@@ -24,6 +24,7 @@ rfd = "0.17"
 unicode-width = "0.2.2"
 
 [target."cfg(windows)".dependencies]
+lnks = { version = "0.3", default-features = false }
 winreg = "0.56"
 
 [build-dependencies]
